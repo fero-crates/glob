@@ -1,0 +1,187 @@
+use std::bench::{Bencher, black_box};
+
+use glob::{Glob, GlobSet, GlobSetBuilder};
+
+fn generate_paths(count: usize) -> Vec<String> {
+    let dirs = [
+        "src",
+        "src/compiler",
+        "src/compiler/lexer",
+        "src/compiler/parser",
+        "src/runtime",
+        "lib/std/src",
+        "tests",
+        "benches",
+        "target/debug/deps",
+        "docs/guide",
+        "packages/web/node_modules/pkg",
+        "assets/images",
+    ];
+    let exts = [
+        "fr", "rs", "toml", "md", "json", "log", "tmp", "o", "js", "ts", "css", "png",
+    ];
+    let names = [
+        "main",
+        "lib",
+        "ast",
+        "lexer",
+        "parser",
+        "codegen",
+        "utils",
+        "helper_test",
+        "config",
+        "index",
+        "README",
+        "Cargo",
+    ];
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let d = dirs[i % dirs.len()];
+        let n = names[(i / dirs.len()) % names.len()];
+        let e = exts[(i * 7 + 3) % exts.len()];
+        out.push(format!("{}/{}_{}.{}", d, n, i % 100, e));
+    }
+    out
+}
+
+fn build_50_pattern_set() -> GlobSet {
+    let patterns = [
+        // 15 extension rules
+        "**/*.tmp",
+        "**/*.log",
+        "**/*.bak",
+        "**/*.swp",
+        "**/*.swo",
+        "**/*.o",
+        "**/*.obj",
+        "**/*.a",
+        "**/*.so",
+        "**/*.dylib",
+        "**/*.dll",
+        "**/*.exe",
+        "**/*.pdb",
+        "**/*.pyc",
+        "**/*.class",
+        // 10 top-level directory rules
+        "target/**",
+        "dist/**",
+        "build/**",
+        "out/**",
+        "coverage/**",
+        ".git/**",
+        ".cache/**",
+        ".idea/**",
+        ".vscode/**",
+        "vendor/**",
+        // 10 exact & basename literals
+        "Cargo.lock",
+        "fero.lock",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "**/.DS_Store",
+        "**/Thumbs.db",
+        "**/.env",
+        "**/.env.local",
+        "**/npm-debug.log",
+        // 8 prefix / suffix / dir-contains rules
+        "**/node_modules/**",
+        "**/__pycache__/**",
+        "src/**/*.fr",
+        "lib/**/*.fr",
+        "tests/**/*_test.fr",
+        "docs/**/*.md",
+        "*.toml",
+        "*.json",
+        // 7 general NFA rules (braces, classes, ?)
+        "{src,lib}/**/*.{fr,rs}",
+        "assets/**/*.{png,jpg,svg,webp}",
+        "packages/*/dist/*.js",
+        "src/**/test_[0-9]?.fr",
+        "**/[._]*.local",
+        "docs/{guide,api}/**/*.{md,html}",
+        "benches/*_bench.{fr,rs}",
+    ];
+
+    let mut builder = GlobSetBuilder::new();
+    for &p in patterns.iter() {
+        builder.add(Glob::new(p).unwrap());
+    }
+    builder.build().unwrap()
+}
+
+#[bench]
+fn glob_ext_2000_paths(b: &mut Bencher) {
+    let g = Glob::new("**/*.fr").unwrap();
+    let paths = generate_paths(2_000);
+    b.iter(|| {
+        let mut hits: usize = 0;
+        for p in paths.iter() {
+            if g.is_match(black_box(p.as_str())) {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+}
+
+#[bench]
+fn glob_prefix_suffix_2000_paths(b: &mut Bencher) {
+    let g = Glob::new("src/**/*.fr").unwrap();
+    let paths = generate_paths(2_000);
+    b.iter(|| {
+        let mut hits: usize = 0;
+        for p in paths.iter() {
+            if g.is_match(black_box(p.as_str())) {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+}
+
+#[bench]
+fn glob_nfa_nested_braces_2000_paths(b: &mut Bencher) {
+    let g = Glob::new("{src,lib}/**/*.{fr,rs}").unwrap();
+    let paths = generate_paths(2_000);
+    b.iter(|| {
+        let mut hits: usize = 0;
+        for p in paths.iter() {
+            if g.is_match(black_box(p.as_str())) {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+}
+
+#[bench]
+fn globset_50_is_match_2000_paths(b: &mut Bencher) {
+    let set = build_50_pattern_set();
+    let paths = generate_paths(2_000);
+    b.iter(|| {
+        let mut hits: usize = 0;
+        for p in paths.iter() {
+            if set.is_match(black_box(p.as_str())) {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+}
+
+#[bench]
+fn globset_50_matches_into_2000_paths(b: &mut Bencher) {
+    let set = build_50_pattern_set();
+    let paths = generate_paths(2_000);
+    let mut out: Vec<usize> = Vec::with_capacity(8);
+    b.iter(|| {
+        let mut total: usize = 0;
+        for p in paths.iter() {
+            set.matches_into(black_box(p.as_str()), &mut out);
+            total += out.len();
+        }
+        black_box(total)
+    });
+}

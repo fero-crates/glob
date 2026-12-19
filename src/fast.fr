@@ -1,0 +1,515 @@
+use std::borrow::Cow;
+
+use crate::{
+    ast::{GlobOptions, Token},
+    nfa::Nfa,
+};
+
+/// Normalizes Windows `\` path separators to `/`, returning a zero-copy borrow
+/// whenever the input contains no backslashes.
+#[inline]
+pub(crate) fn normalize_path<'a>(bytes: &'a [u8]) -> Cow<'a, [u8]> {
+    if !contains_byte(bytes, b'\\') {
+        return Cow::Borrowed(bytes);
+    }
+    let mut owned = Vec::with_capacity(bytes.len());
+    for &b in bytes.iter() {
+        owned.push(if b == b'\\' { b'/' } else { b });
+    }
+    Cow::Owned(owned)
+}
+
+#[inline]
+pub(crate) fn contains_byte(bytes: &[u8], needle: u8) -> bool {
+    for &b in bytes.iter() {
+        if b == needle {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Returns the portion of a normalized path after the last `/` (or the full
+/// path if no `/`).
+#[inline]
+pub(crate) fn basename(bytes: &[u8]) -> &[u8] {
+    match rfind_byte(bytes, b'/') {
+        Some(idx) => &bytes[idx + 1..],
+        None => bytes,
+    }
+}
+
+/// Returns the portion of `name` after the last `.` (excluding the `.` itself),
+/// or `None` if `name` contains no `.`.
+#[inline]
+pub(crate) fn file_ext(name: &[u8]) -> Option<&[u8]> {
+    let dot = rfind_byte(name, b'.')?;
+    Some(&name[dot + 1..])
+}
+
+#[inline]
+pub(crate) fn eq_bytes(a: &[u8], b: &[u8], ci: bool) -> bool {
+    if ci {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+#[inline]
+pub(crate) fn starts_with_bytes(haystack: &[u8], prefix: &[u8], ci: bool) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    eq_bytes(&haystack[..prefix.len()], prefix, ci)
+}
+
+#[inline]
+pub(crate) fn ends_with_bytes(haystack: &[u8], suffix: &[u8], ci: bool) -> bool {
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    eq_bytes(&haystack[haystack.len() - suffix.len()..], suffix, ci)
+}
+
+/// Checks if `bytes` contains `seg` as a complete directory component followed
+/// by `/` (i.e. starts with `seg/` or contains `/seg/`).
+pub(crate) fn contains_dir_component(bytes: &[u8], seg: &[u8], ci: bool) -> bool {
+    let seg_len = seg.len();
+    if bytes.len() <= seg_len {
+        return false;
+    }
+    // Check start: `seg/`
+    if bytes[seg_len] == b'/' && eq_bytes(&bytes[..seg_len], seg, ci) {
+        return true;
+    }
+    // Scan for `/seg/`
+    let mut i = 0;
+    let limit = bytes.len() - seg_len - 1;
+    while i < limit {
+        if bytes[i] == b'/' {
+            let start = i + 1;
+            let end = start + seg_len;
+            if bytes[end] == b'/' && eq_bytes(&bytes[start..end], seg, ci) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuffixMode {
+    /// `*suffix` with `literal_separator`: no `/` may precede `suffix`.
+    NoSlashBefore,
+    /// `**/*suffix` or `!literal_separator`: any bytes may precede `suffix`.
+    AnyBefore,
+    /// `**/a/b`: matches `a/b` or anything ending in `/a/b`.
+    PathBoundary,
+}
+
+/// Compiled matching strategy for a single glob pattern.
+#[derive(Clone, Debug)]
+pub(crate) enum Matcher {
+    /// Matches every path (`**`).
+    MatchAll,
+    /// Exact literal match (`Cargo.toml`, `src/lib.fr`).
+    Literal { pat: Vec<u8>, ci: bool },
+    /// Matches any path whose basename equals `pat` (`**/target`).
+    BasenameLiteral { pat: Vec<u8>, ci: bool },
+    /// Matches a single extension (`*.rs`, `**/*.tmp`).
+    Extension {
+        ext: Vec<u8>,
+        recursive: bool,
+        ci: bool,
+    },
+    /// Matches a small set of extensions (`*.{fr,rs}`, `**/*.{fr,rs}`).
+    Extensions {
+        exts: Vec<Vec<u8>>,
+        recursive: bool,
+        ci: bool,
+    },
+    /// Prefix match (`src/*`, `target/**`).
+    Prefix {
+        prefix: Vec<u8>,
+        recursive: bool,
+        ci: bool,
+    },
+    /// Suffix match (`*_test.fr`, `**/*_test.fr`, `**/a/b`).
+    Suffix {
+        suffix: Vec<u8>,
+        mode: SuffixMode,
+        ci: bool,
+    },
+    /// Prefix + wildcard + suffix (`src/*.fr`, `src/**/*.fr`).
+    PrefixSuffix {
+        prefix: Vec<u8>,
+        suffix: Vec<u8>,
+        allow_slash_between: bool,
+        ci: bool,
+    },
+    /// Matches any path containing directory segment `seg/` (`**/node_modules/**`).
+    DirContains { seg: Vec<u8>, ci: bool },
+    /// General Thompson NFA fallback (linear time, zero catastrophic backtracking).
+    Nfa(Box<Nfa>),
+}
+
+impl Matcher {
+    pub(crate) fn compile(tokens: &[Token], opts: GlobOptions) -> Matcher {
+        classify(tokens, opts)
+    }
+
+    #[inline]
+    pub(crate) fn is_match_normalized(&self, bytes: &[u8]) -> bool {
+        match self {
+            Matcher::MatchAll => true,
+            Matcher::Literal { pat, ci } => eq_bytes(bytes, pat.as_slice(), *ci),
+            Matcher::BasenameLiteral { pat, ci } => eq_bytes(basename(bytes), pat.as_slice(), *ci),
+            Matcher::Extension { ext, recursive, ci } => {
+                if !*recursive && contains_byte(bytes, b'/') {
+                    return false;
+                }
+                match file_ext(basename(bytes)) {
+                    Some(e) => eq_bytes(e, ext.as_slice(), *ci),
+                    None => false,
+                }
+            }
+            Matcher::Extensions {
+                exts,
+                recursive,
+                ci,
+            } => {
+                if !*recursive && contains_byte(bytes, b'/') {
+                    return false;
+                }
+                let Some(e) = file_ext(basename(bytes)) else {
+                    return false;
+                };
+                for ext in exts.iter() {
+                    if eq_bytes(e, ext.as_slice(), *ci) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Matcher::Prefix {
+                prefix,
+                recursive,
+                ci,
+            } => {
+                if !starts_with_bytes(bytes, prefix.as_slice(), *ci) {
+                    return false;
+                }
+                *recursive || !contains_byte(&bytes[prefix.len()..], b'/')
+            }
+            Matcher::Suffix { suffix, mode, ci } => match mode {
+                SuffixMode::AnyBefore => ends_with_bytes(bytes, suffix.as_slice(), *ci),
+                SuffixMode::NoSlashBefore => {
+                    ends_with_bytes(bytes, suffix.as_slice(), *ci)
+                        && !contains_byte(&bytes[..bytes.len() - suffix.len()], b'/')
+                }
+                SuffixMode::PathBoundary => {
+                    if !ends_with_bytes(bytes, suffix.as_slice(), *ci) {
+                        return false;
+                    }
+                    bytes.len() == suffix.len() || bytes[bytes.len() - suffix.len() - 1] == b'/'
+                }
+            },
+            Matcher::PrefixSuffix {
+                prefix,
+                suffix,
+                allow_slash_between,
+                ci,
+            } => {
+                if bytes.len() < prefix.len() + suffix.len() {
+                    return false;
+                }
+                if !starts_with_bytes(bytes, prefix.as_slice(), *ci)
+                    || !ends_with_bytes(bytes, suffix.as_slice(), *ci)
+                {
+                    return false;
+                }
+                *allow_slash_between
+                    || !contains_byte(&bytes[prefix.len()..bytes.len() - suffix.len()], b'/')
+            }
+            Matcher::DirContains { seg, ci } => contains_dir_component(bytes, seg.as_slice(), *ci),
+            Matcher::Nfa(nfa) => nfa.is_match(bytes),
+        }
+    }
+}
+
+fn extract_literal(tokens: &[Token], ci: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut buf = [0u8; 4];
+    for tok in tokens.iter() {
+        match tok {
+            Token::Literal(c) => {
+                let ch = *c;
+                if ci {
+                    if !ch.is_ascii() {
+                        // Fall back to Unicode-aware NFA for non-ASCII case
+                        // folding.
+                        return None;
+                    }
+                    out.push((ch as u8).to_ascii_lowercase());
+                } else {
+                    let s = ch.encode_utf8(&mut buf);
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_simple_ext(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && !contains_byte(bytes, b'/') && !contains_byte(bytes, b'.')
+}
+
+fn try_extract_dot_exts(tail: &[Token], ci: bool) -> Option<Vec<Vec<u8>>> {
+    if tail.len() < 2 {
+        return None;
+    }
+    if !matches!(tail[0], Token::Literal('.')) {
+        return None;
+    }
+    let after_dot = &tail[1..];
+    if let Some(ext) = extract_literal(after_dot, ci) {
+        if is_simple_ext(ext.as_slice()) {
+            return Some(vec![ext]);
+        }
+        return None;
+    }
+    if after_dot.len() == 1 {
+        if let Token::Alternation(branches) = &after_dot[0] {
+            if !branches.is_empty() && branches.len() <= 32 {
+                let mut exts = Vec::with_capacity(branches.len());
+                for b in branches.iter() {
+                    let ext = extract_literal(b.as_slice(), ci)?;
+                    if !is_simple_ext(ext.as_slice()) {
+                        return None;
+                    }
+                    exts.push(ext);
+                }
+                return Some(exts);
+            }
+        }
+    }
+    None
+}
+
+fn classify(tokens: &[Token], opts: GlobOptions) -> Matcher {
+    let ci = opts.case_insensitive;
+
+    // 1. Empty pattern -> matches ""
+    if tokens.is_empty() {
+        return Matcher::Literal {
+            pat: Vec::new(),
+            ci: false,
+        };
+    }
+
+    // 2. MatchAll (`**`, or `*` when !literal_separator)
+    if tokens.len() == 1 {
+        match tokens[0] {
+            Token::AnyRecursive => return Matcher::MatchAll,
+            Token::ZeroOrMore if !opts.literal_separator => return Matcher::MatchAll,
+            Token::ZeroOrMore => {
+                return Matcher::Prefix {
+                    prefix: Vec::new(),
+                    recursive: false,
+                    ci: false,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Exact literal
+    if let Some(lit) = extract_literal(tokens, ci) {
+        return Matcher::Literal { pat: lit, ci };
+    }
+
+    // 4. Patterns starting with `**/` (ZeroOrMoreDirs)
+    if matches!(tokens[0], Token::ZeroOrMoreDirs) {
+        let rest = &tokens[1..];
+        if !rest.is_empty() {
+            // 4a. `**/literal` or `**/a/b`
+            if let Some(lit) = extract_literal(rest, ci) {
+                if !contains_byte(lit.as_slice(), b'/') {
+                    return Matcher::BasenameLiteral { pat: lit, ci };
+                } else {
+                    return Matcher::Suffix {
+                        suffix: lit,
+                        mode: SuffixMode::PathBoundary,
+                        ci,
+                    };
+                }
+            }
+
+            // 4b. `**/*.ext`, `**/*.{a,b}`, `**/*suffix`
+            if matches!(rest[0], Token::ZeroOrMore | Token::AnyRecursive) {
+                let tail = &rest[1..];
+                if let Some(mut exts) = try_extract_dot_exts(tail, ci) {
+                    if exts.len() == 1 {
+                        return Matcher::Extension {
+                            ext: exts.pop().unwrap(),
+                            recursive: true,
+                            ci,
+                        };
+                    } else {
+                        return Matcher::Extensions {
+                            exts,
+                            recursive: true,
+                            ci,
+                        };
+                    }
+                }
+                if !tail.is_empty() {
+                    if let Some(suf) = extract_literal(tail, ci) {
+                        if !contains_byte(suf.as_slice(), b'/') {
+                            return Matcher::Suffix {
+                                suffix: suf,
+                                mode: SuffixMode::AnyBefore,
+                                ci,
+                            };
+                        }
+                    }
+                }
+            }
+
+            // 4c. `**/dir/**`
+            if rest.len() >= 3
+                && matches!(rest[rest.len() - 1], Token::AnyRecursive)
+                && matches!(rest[rest.len() - 2], Token::Literal('/'))
+            {
+                if let Some(seg) = extract_literal(&rest[..rest.len() - 2], ci) {
+                    if !seg.is_empty() && !contains_byte(seg.as_slice(), b'/') {
+                        return Matcher::DirContains { seg, ci };
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Patterns starting with `*` (ZeroOrMore) or AnyRecursive
+    if matches!(tokens[0], Token::ZeroOrMore | Token::AnyRecursive) {
+        let recursive = matches!(tokens[0], Token::AnyRecursive) || !opts.literal_separator;
+        let tail = &tokens[1..];
+        if let Some(mut exts) = try_extract_dot_exts(tail, ci) {
+            if exts.len() == 1 {
+                return Matcher::Extension {
+                    ext: exts.pop().unwrap(),
+                    recursive,
+                    ci,
+                };
+            } else {
+                return Matcher::Extensions {
+                    exts,
+                    recursive,
+                    ci,
+                };
+            }
+        }
+        if let Some(suf) = extract_literal(tail, ci) {
+            let mode = if recursive {
+                SuffixMode::AnyBefore
+            } else {
+                SuffixMode::NoSlashBefore
+            };
+            return Matcher::Suffix {
+                suffix: suf,
+                mode,
+                ci,
+            };
+        }
+    }
+
+    // 6. Patterns starting with literal prefix
+    let mut prefix_end = 0;
+    while prefix_end < tokens.len() && matches!(tokens[prefix_end], Token::Literal(_)) {
+        prefix_end += 1;
+    }
+    if prefix_end > 0 {
+        if let Some(prefix) = extract_literal(&tokens[..prefix_end], ci) {
+            let rest = &tokens[prefix_end..];
+            // 6a. `prefix/**` or `prefix*`
+            if rest.len() == 1 {
+                if matches!(rest[0], Token::AnyRecursive) {
+                    return Matcher::Prefix {
+                        prefix,
+                        recursive: true,
+                        ci,
+                    };
+                }
+                if matches!(rest[0], Token::ZeroOrMore) {
+                    return Matcher::Prefix {
+                        prefix,
+                        recursive: !opts.literal_separator,
+                        ci,
+                    };
+                }
+            }
+
+            // 6b. `prefix*suffix`
+            if rest.len() >= 2 && matches!(rest[0], Token::ZeroOrMore | Token::AnyRecursive) {
+                let allow_slash = matches!(rest[0], Token::AnyRecursive) || !opts.literal_separator;
+                if let Some(suffix) = extract_literal(&rest[1..], ci) {
+                    return Matcher::PrefixSuffix {
+                        prefix,
+                        suffix,
+                        allow_slash_between: allow_slash,
+                        ci,
+                    };
+                }
+            }
+
+            // 6c. `dir/**/*suffix` (e.g. `src/**/*.fr`)
+            if rest.len() >= 3
+                && prefix.last() == Some(&b'/')
+                && matches!(rest[0], Token::ZeroOrMoreDirs)
+                && matches!(rest[1], Token::ZeroOrMore | Token::AnyRecursive)
+            {
+                if let Some(suffix) = extract_literal(&rest[2..], ci) {
+                    if !contains_byte(suffix.as_slice(), b'/') {
+                        return Matcher::PrefixSuffix {
+                            prefix,
+                            suffix,
+                            allow_slash_between: true,
+                            ci,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    Matcher::Nfa(Box::new(Nfa::compile(tokens, opts)))
+}

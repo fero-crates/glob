@@ -1,0 +1,451 @@
+use crate::error::{Error, ErrorKind};
+
+const MAX_BRACE_DEPTH: usize = 64;
+
+/// Configuration options controlling glob syntax and matching behavior.
+///
+/// # Examples
+///
+/// ```
+/// use glob::{Glob, GlobOptions};
+///
+/// let opts = GlobOptions {
+///     case_insensitive: true,
+///     literal_separator: true,
+///     backslash_escape: true,
+/// };
+/// let g = Glob::with_options("*.RS", opts).unwrap();
+/// assert!(g.is_match("main.rs"));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobOptions {
+    /// Perform case-insensitive matching. Defaults to `false`.
+    pub case_insensitive: bool,
+    /// Require path separators (`/`) to be matched literally rather than by
+    /// `*`, `?`, or `[...]`. Defaults to `true`.
+    pub literal_separator: bool,
+    /// Treat `\` as an escape character in glob patterns (e.g. `\*`, `\[`, `\{`).
+    /// When `false`, `\` in patterns acts as a literal path separator (`/`).
+    /// Defaults to `true`.
+    pub backslash_escape: bool,
+}
+
+impl Default for GlobOptions {
+    fn default() -> GlobOptions {
+        GlobOptions {
+            case_insensitive: false,
+            literal_separator: true,
+            backslash_escape: true,
+        }
+    }
+}
+
+/// A compiled character class such as `[a-z]` or `[!0-9]`.
+#[derive(Clone, Debug)]
+pub(crate) struct CharClass {
+    pub(crate) negated: bool,
+    pub(crate) ranges: Vec<(char, char)>,
+    pub(crate) ascii_mask: [u64; 2],
+    pub(crate) case_insensitive: bool,
+    pub(crate) literal_separator: bool,
+}
+
+impl CharClass {
+    pub(crate) fn new(
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        case_insensitive: bool,
+        literal_separator: bool,
+    ) -> CharClass {
+        let mut ascii_mask = [0u64; 2];
+        let mut b: u8 = 0;
+        while b < 128 {
+            if literal_separator && b == b'/' {
+                b += 1;
+                continue;
+            }
+            let c = b as char;
+            let mut in_ranges = false;
+            for &(lo, hi) in ranges.iter() {
+                if c >= lo && c <= hi {
+                    in_ranges = true;
+                    break;
+                }
+                if case_insensitive {
+                    let lc = b.to_ascii_lowercase() as char;
+                    let uc = b.to_ascii_uppercase() as char;
+                    if (lc >= lo && lc <= hi) || (uc >= lo && uc <= hi) {
+                        in_ranges = true;
+                        break;
+                    }
+                }
+            }
+            let matched = if negated { !in_ranges } else { in_ranges };
+            if matched {
+                ascii_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            b += 1;
+        }
+        CharClass {
+            negated,
+            ranges,
+            ascii_mask,
+            case_insensitive,
+            literal_separator,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_cp(&self, cp: u32) -> bool {
+        if cp < 128 {
+            return (self.ascii_mask[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0;
+        }
+        if cp > 0x10FFFF {
+            // Raw invalid UTF-8 byte; never in Unicode char ranges.
+            return self.negated;
+        }
+        let Some(c) = char::from_u32(cp) else {
+            return self.negated;
+        };
+        let mut in_ranges = false;
+        for &(lo, hi) in self.ranges.iter() {
+            if c >= lo && c <= hi {
+                in_ranges = true;
+                break;
+            }
+            if self.case_insensitive && matches_range_unicode_ci(c, lo, hi) {
+                in_ranges = true;
+                break;
+            }
+        }
+        if self.negated { !in_ranges } else { in_ranges }
+    }
+}
+
+/// Checks whether `c` falls within `lo..=hi` under simple Unicode case folding.
+pub(crate) fn matches_range_unicode_ci(c: char, lo: char, hi: char) -> bool {
+    let mut lower = c.to_lowercase();
+    if let Some(lc) = lower.next() {
+        if lower.next().is_none() && lc >= lo && lc <= hi {
+            return true;
+        }
+    }
+    let mut upper = c.to_uppercase();
+    if let Some(uc) = upper.next() {
+        if upper.next().is_none() && uc >= lo && uc <= hi {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether two Unicode scalar values are equal under simple case
+/// folding.
+#[inline]
+pub(crate) fn chars_eq_ci(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return (a as u8).to_ascii_lowercase() == (b as u8).to_ascii_lowercase();
+    }
+    let mut al = a.to_lowercase();
+    let mut bl = b.to_lowercase();
+    loop {
+        match (al.next(), bl.next()) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    break;
+                }
+            }
+            (None, None) => return true,
+            _ => break,
+        }
+    }
+    let mut au = a.to_uppercase();
+    let mut bu = b.to_uppercase();
+    loop {
+        match (au.next(), bu.next()) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// AST token produced by the glob parser.
+#[derive(Clone, Debug)]
+pub(crate) enum Token {
+    /// A literal Unicode character.
+    Literal(char),
+    /// `?`: matches any single character (excluding `/` if `literal_separator`).
+    AnyChar,
+    /// `*`: matches zero or more non-`/` characters (when `literal_separator`).
+    ZeroOrMore,
+    /// `**/`: matches empty or any prefix ending with `/`.
+    ZeroOrMoreDirs,
+    /// `**` (or `*` when `!literal_separator`): matches any sequence including `/`.
+    AnyRecursive,
+    /// `[...]`: character class.
+    Class(CharClass),
+    /// `{a,b,c}`: alternation of token sequences.
+    Alternation(Vec<Vec<Token>>),
+}
+
+struct Parser<'a> {
+    pattern: &'a str,
+    chars: Vec<(usize, char)>,
+    pos: usize,
+    opts: GlobOptions,
+}
+
+pub(crate) fn parse(pattern: &str, opts: GlobOptions) -> Result<Vec<Token>, Error> {
+    let chars: Vec<(usize, char)> = pattern.char_indices().collect();
+    let mut parser = Parser {
+        pattern,
+        chars,
+        pos: 0,
+        opts,
+    };
+    parser.parse_seq(false, true, 0)
+}
+
+impl<'a> Parser<'a> {
+    fn is_sep_at(&self, idx: usize) -> bool {
+        let c = self.chars[idx].1;
+        c == '/' || (!self.opts.backslash_escape && c == '\\')
+    }
+
+    fn parse_seq(
+        &mut self,
+        in_brace: bool,
+        seg_start_init: bool,
+        depth: usize,
+    ) -> Result<Vec<Token>, Error> {
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut seg_start = seg_start_init;
+
+        while self.pos < self.chars.len() {
+            let (byte_pos, c) = self.chars[self.pos];
+            if in_brace && (c == ',' || c == '}') {
+                break;
+            }
+            if !in_brace && c == '}' {
+                return Err(Error::new(
+                    self.pattern,
+                    byte_pos,
+                    ErrorKind::UnmatchedCloseBrace,
+                ));
+            }
+
+            if c == '\\' {
+                if self.opts.backslash_escape {
+                    self.pos += 1;
+                    if self.pos >= self.chars.len() {
+                        return Err(Error::new(
+                            self.pattern,
+                            byte_pos,
+                            ErrorKind::DanglingEscape,
+                        ));
+                    }
+                    let (_, esc) = self.chars[self.pos];
+                    self.pos += 1;
+                    tokens.push(Token::Literal(esc));
+                    seg_start = esc == '/';
+                } else {
+                    self.pos += 1;
+                    tokens.push(Token::Literal('/'));
+                    seg_start = true;
+                }
+            } else if c == '?' {
+                self.pos += 1;
+                tokens.push(Token::AnyChar);
+                seg_start = false;
+            } else if c == '*' {
+                let start_idx = self.pos;
+                while self.pos < self.chars.len() && self.chars[self.pos].1 == '*' {
+                    self.pos += 1;
+                }
+                let star_count = self.pos - start_idx;
+                let next_is_sep = self.pos < self.chars.len() && self.is_sep_at(self.pos);
+                let next_is_end = self.pos >= self.chars.len()
+                    || (in_brace
+                        && (self.chars[self.pos].1 == ',' || self.chars[self.pos].1 == '}'));
+
+                if star_count == 2 && seg_start && (next_is_sep || next_is_end) {
+                    if next_is_sep {
+                        self.pos += 1;
+                        if !matches!(tokens.last(), Some(Token::ZeroOrMoreDirs)) {
+                            tokens.push(Token::ZeroOrMoreDirs);
+                        }
+                        seg_start = true;
+                    } else {
+                        if matches!(tokens.last(), Some(Token::ZeroOrMoreDirs)) {
+                            tokens.pop();
+                        }
+                        if !matches!(tokens.last(), Some(Token::AnyRecursive)) {
+                            tokens.push(Token::AnyRecursive);
+                        }
+                        seg_start = false;
+                    }
+                } else if !self.opts.literal_separator {
+                    if !matches!(tokens.last(), Some(Token::AnyRecursive)) {
+                        tokens.push(Token::AnyRecursive);
+                    }
+                    seg_start = false;
+                } else {
+                    if !matches!(tokens.last(), Some(Token::ZeroOrMore)) {
+                        tokens.push(Token::ZeroOrMore);
+                    }
+                    seg_start = false;
+                }
+            } else if c == '[' {
+                let cls = self.parse_class(byte_pos)?;
+                tokens.push(Token::Class(cls));
+                seg_start = false;
+            } else if c == '{' {
+                if depth >= MAX_BRACE_DEPTH {
+                    return Err(Error::new(
+                        self.pattern,
+                        byte_pos,
+                        ErrorKind::NestingTooDeep,
+                    ));
+                }
+                let branches = self.parse_brace(byte_pos, seg_start, depth + 1)?;
+                let all_end_sep = !branches.is_empty()
+                    && branches.iter().all(|b| ends_at_seg_boundary(b, seg_start));
+                if branches.len() == 1 {
+                    let mut only = branches;
+                    let branch = only.pop().unwrap();
+                    tokens.extend(branch);
+                } else {
+                    tokens.push(Token::Alternation(branches));
+                }
+                seg_start = all_end_sep;
+            } else {
+                self.pos += 1;
+                tokens.push(Token::Literal(c));
+                seg_start = c == '/';
+            }
+        }
+
+        Ok(tokens)
+    }
+
+    fn parse_brace(
+        &mut self,
+        open_pos: usize,
+        seg_start: bool,
+        depth: usize,
+    ) -> Result<Vec<Vec<Token>>, Error> {
+        // Consume '{'
+        self.pos += 1;
+        let mut branches: Vec<Vec<Token>> = Vec::new();
+        loop {
+            let branch = self.parse_seq(true, seg_start, depth)?;
+            branches.push(branch);
+            if self.pos >= self.chars.len() {
+                return Err(Error::new(self.pattern, open_pos, ErrorKind::UnclosedBrace));
+            }
+            let (_, delim) = self.chars[self.pos];
+            self.pos += 1;
+            if delim == '}' {
+                break;
+            }
+            // delim == ',' -> continue to next branch
+        }
+        Ok(branches)
+    }
+
+    fn parse_class(&mut self, open_pos: usize) -> Result<CharClass, Error> {
+        // Consume '['
+        self.pos += 1;
+        let mut negated = false;
+        if self.pos < self.chars.len() {
+            let c = self.chars[self.pos].1;
+            if c == '!' || c == '^' {
+                negated = true;
+                self.pos += 1;
+            }
+        }
+
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        let mut first = true;
+
+        loop {
+            if self.pos >= self.chars.len() {
+                return Err(Error::new(self.pattern, open_pos, ErrorKind::UnclosedClass));
+            }
+            if !first && self.chars[self.pos].1 == ']' {
+                self.pos += 1;
+                break;
+            }
+
+            let range_pos = self.chars[self.pos].0;
+            let start_ch = self.read_class_char(open_pos)?;
+            first = false;
+
+            if self.pos + 1 < self.chars.len()
+                && self.chars[self.pos].1 == '-'
+                && self.chars[self.pos + 1].1 != ']'
+            {
+                // Consume '-'
+                self.pos += 1;
+                let end_ch = self.read_class_char(open_pos)?;
+                if start_ch > end_ch {
+                    return Err(Error::new(
+                        self.pattern,
+                        range_pos,
+                        ErrorKind::InvalidRange {
+                            start: start_ch,
+                            end: end_ch,
+                        },
+                    ));
+                }
+                ranges.push((start_ch, end_ch));
+            } else {
+                ranges.push((start_ch, start_ch));
+            }
+        }
+
+        Ok(CharClass::new(
+            negated,
+            ranges,
+            self.opts.case_insensitive,
+            self.opts.literal_separator,
+        ))
+    }
+
+    fn read_class_char(&mut self, open_pos: usize) -> Result<char, Error> {
+        if self.pos >= self.chars.len() {
+            return Err(Error::new(self.pattern, open_pos, ErrorKind::UnclosedClass));
+        }
+        let (_, c) = self.chars[self.pos];
+        if c == '\\' && self.opts.backslash_escape {
+            self.pos += 1;
+            if self.pos >= self.chars.len() {
+                return Err(Error::new(self.pattern, open_pos, ErrorKind::UnclosedClass));
+            }
+            let (_, esc) = self.chars[self.pos];
+            self.pos += 1;
+            return Ok(esc);
+        }
+        self.pos += 1;
+        Ok(c)
+    }
+}
+
+fn ends_at_seg_boundary(tokens: &[Token], seg_start: bool) -> bool {
+    match tokens.last() {
+        None => seg_start,
+        Some(Token::Literal('/')) | Some(Token::ZeroOrMoreDirs) => true,
+        Some(Token::Alternation(branches)) => {
+            !branches.is_empty() && branches.iter().all(|b| ends_at_seg_boundary(b, false))
+        }
+        _ => false,
+    }
+}

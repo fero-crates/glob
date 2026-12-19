@@ -1,0 +1,386 @@
+use std::path::Path;
+
+use glob::{Error, Glob, GlobOptions, GlobSet, GlobSetBuilder};
+
+#[test]
+fn literal_and_empty_patterns() {
+    let empty = Glob::new("").unwrap();
+    assert_eq!(empty.as_str(), "");
+    assert!(empty.is_match(""));
+    assert!(!empty.is_match("a"));
+
+    let lit = Glob::new("src/main.fr").unwrap();
+    assert_eq!(lit.as_str(), "src/main.fr");
+    assert!(lit.is_match("src/main.fr"));
+    assert!(lit.is_match("src\\main.fr"));
+    assert!(lit.is_match_path(Path::new("src/main.fr")));
+    assert!(!lit.is_match("src/lib.fr"));
+    assert!(!lit.is_match("a/src/main.fr"));
+}
+
+#[test]
+fn single_star_and_question_mark() {
+    let star = Glob::new("*.fr").unwrap();
+    assert!(star.is_match("main.fr"));
+    assert!(star.is_match(".fr"));
+    assert!(!star.is_match("src/main.fr"));
+    assert!(!star.is_match("main.rs"));
+
+    let q = Glob::new("a?c").unwrap();
+    assert!(q.is_match("abc"));
+    assert!(q.is_match("a1c"));
+    assert!(q.is_match("aéс") || q.is_match("aéc"));
+    assert!(q.is_match("aéc"));
+    assert!(!q.is_match("ac"));
+    assert!(!q.is_match("abbc"));
+    assert!(!q.is_match("a/c"));
+    assert!(!q.is_match("a\\c"));
+
+    // literal_separator = false allows * and ? to cross '/'
+    let non_lit_star = Glob::with_options(
+        "*.fr",
+        GlobOptions {
+            literal_separator: false,
+            ..GlobOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(non_lit_star.is_match("main.fr"));
+    assert!(non_lit_star.is_match("src/a/b/main.fr"));
+
+    let non_lit_q = Glob::with_options(
+        "a?c",
+        GlobOptions {
+            literal_separator: false,
+            ..GlobOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(non_lit_q.is_match("a/c"));
+    assert!(non_lit_q.is_match("a\\c"));
+}
+
+#[test]
+fn globstar_start_middle_end() {
+    // Leading **/
+    let lead = Glob::new("**/foo").unwrap();
+    assert!(lead.is_match("foo"));
+    assert!(lead.is_match("a/foo"));
+    assert!(lead.is_match("a/b/c/foo"));
+    assert!(lead.is_match("/foo"));
+    assert!(!lead.is_match("barfoo"));
+    assert!(!lead.is_match("foo/bar"));
+    assert!(!lead.is_match("a/foo/"));
+
+    // Trailing /**
+    let trail = Glob::new("foo/**").unwrap();
+    assert!(trail.is_match("foo/a"));
+    assert!(trail.is_match("foo/a/b/c"));
+    assert!(trail.is_match("foo/"));
+    assert!(!trail.is_match("foo"));
+    assert!(!trail.is_match("foobar/a"));
+
+    // Middle /**/
+    let mid = Glob::new("a/**/b").unwrap();
+    assert!(mid.is_match("a/b"));
+    assert!(mid.is_match("a/x/b"));
+    assert!(mid.is_match("a/x/y/z/b"));
+    assert!(!mid.is_match("ab"));
+    assert!(!mid.is_match("a/xb"));
+    assert!(!mid.is_match("a/b/c"));
+
+    // Standalone **
+    let all = Glob::new("**").unwrap();
+    assert!(all.is_match(""));
+    assert!(all.is_match("foo"));
+    assert!(all.is_match("a/b/c/d.fr"));
+
+    // Multiple **
+    let multi = Glob::new("**/src/**/test_*.fr").unwrap();
+    assert!(multi.is_match("src/test_a.fr"));
+    assert!(multi.is_match("crates/foo/src/unit/test_bar.fr"));
+    assert!(!multi.is_match("crates/foo/lib/test_bar.fr"));
+
+    // **/dir/**
+    let dir_mid = Glob::new("**/target/**").unwrap();
+    assert!(dir_mid.is_match("target/debug/app"));
+    assert!(dir_mid.is_match("crates/foo/target/release/lib.a"));
+    assert!(!dir_mid.is_match("target"));
+    assert!(!dir_mid.is_match("my_target/debug"));
+}
+
+#[test]
+fn brace_alternation_and_nesting() {
+    let basic = Glob::new("{src,lib}/**/*.{fr,rs}").unwrap();
+    assert!(basic.is_match("src/main.fr"));
+    assert!(basic.is_match("src/a/b/mod.rs"));
+    assert!(basic.is_match("lib/util.fr"));
+    assert!(basic.is_match("lib\\nested\\file.rs"));
+    assert!(!basic.is_match("tests/main.fr"));
+    assert!(!basic.is_match("src/main.py"));
+
+    // Nested braces {a,{b,c}}
+    let nested = Glob::new("file_{a,{b,{c,d}}}.txt").unwrap();
+    assert!(nested.is_match("file_a.txt"));
+    assert!(nested.is_match("file_b.txt"));
+    assert!(nested.is_match("file_c.txt"));
+    assert!(nested.is_match("file_d.txt"));
+    assert!(!nested.is_match("file_e.txt"));
+
+    // Empty branch alternatives
+    let opt_suffix = Glob::new("foo{,.bak}").unwrap();
+    assert!(opt_suffix.is_match("foo"));
+    assert!(opt_suffix.is_match("foo.bak"));
+    assert!(!opt_suffix.is_match("foo.tmp"));
+
+    // Comma outside braces is literal
+    let comma = Glob::new("a,b.txt").unwrap();
+    assert!(comma.is_match("a,b.txt"));
+    assert!(!comma.is_match("a.txt"));
+}
+
+#[test]
+fn character_classes() {
+    let simple = Glob::new("file[abc].txt").unwrap();
+    assert!(simple.is_match("filea.txt"));
+    assert!(simple.is_match("fileb.txt"));
+    assert!(simple.is_match("filec.txt"));
+    assert!(!simple.is_match("filed.txt"));
+
+    let range = Glob::new("item[0-9][a-z].log").unwrap();
+    assert!(range.is_match("item0a.log"));
+    assert!(range.is_match("item9z.log"));
+    assert!(!range.is_match("itemaa.log"));
+    assert!(!range.is_match("item5A.log"));
+
+    let neg_bang = Glob::new("[!0-9]*.txt").unwrap();
+    assert!(neg_bang.is_match("abc.txt"));
+    assert!(!neg_bang.is_match("1abc.txt"));
+    assert!(!neg_bang.is_match("/abc.txt"));
+
+    let neg_caret = Glob::new("[^a-z].txt").unwrap();
+    assert!(neg_caret.is_match("5.txt"));
+    assert!(neg_caret.is_match("A.txt"));
+    assert!(!neg_caret.is_match("m.txt"));
+    assert!(!neg_caret.is_match("/.txt"));
+
+    // Escaped ] and - inside character classes
+    let esc_class = Glob::new(r"[\]\-a]").unwrap();
+    assert!(esc_class.is_match("]"));
+    assert!(esc_class.is_match("-"));
+    assert!(esc_class.is_match("a"));
+    assert!(!esc_class.is_match("b"));
+
+    // Leading ] and trailing - are literal inside classes
+    let edge_class = Glob::new("[]a-]").unwrap();
+    assert!(edge_class.is_match("]"));
+    assert!(edge_class.is_match("a"));
+    assert!(edge_class.is_match("-"));
+    assert!(!edge_class.is_match("b"));
+
+    // Range spanning '/' ('.'=46, '/'=47, '0'=48) must NOT match '/' when literal_separator=true
+    let slash_range = Glob::new("a[.-0]b").unwrap();
+    assert!(slash_range.is_match("a.b"));
+    assert!(slash_range.is_match("a0b"));
+    assert!(!slash_range.is_match("a/b"));
+
+    let slash_range_nonlit = Glob::with_options(
+        "a[.-0]b",
+        GlobOptions {
+            literal_separator: false,
+            ..GlobOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(slash_range_nonlit.is_match("a/b"));
+}
+
+#[test]
+fn escaping_and_windows_paths() {
+    let escaped = Glob::new(r"foo\*bar\?\[1\]\{a,b\}").unwrap();
+    assert!(escaped.is_match("foo*bar?[1]{a,b}"));
+    assert!(!escaped.is_match("fooXbar?[1]{a,b}"));
+
+    // Windows path normalization on match
+    let g = Glob::new("src/**/*.fr").unwrap();
+    assert!(g.is_match(r"src\main.fr"));
+    assert!(g.is_match(r"src\compiler\lexer\token.fr"));
+    assert!(g.is_match_path(Path::new(r"src\main.fr")));
+
+    // backslash_escape = false treats pattern '\' as '/'
+    let win_pat = Glob::with_options(
+        r"src\**\*.fr",
+        GlobOptions {
+            backslash_escape: false,
+            ..GlobOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(win_pat.is_match(r"src\main.fr"));
+    assert!(win_pat.is_match("src/sub/main.fr"));
+}
+
+#[test]
+fn case_insensitivity() {
+    let ci = GlobOptions {
+        case_insensitive: true,
+        ..GlobOptions::default()
+    };
+
+    let ext = Glob::with_options("*.RS", ci).unwrap();
+    assert!(ext.is_match("main.rs"));
+    assert!(ext.is_match("MAIN.RS"));
+    assert!(ext.is_match("Main.Rs"));
+
+    let lit = Glob::with_options("README.md", ci).unwrap();
+    assert!(lit.is_match("readme.md"));
+    assert!(lit.is_match("README.MD"));
+
+    let cls = Glob::with_options("[a-f][0-9].txt", ci).unwrap();
+    assert!(cls.is_match("A5.TXT"));
+    assert!(cls.is_match("f9.txt"));
+    assert!(!cls.is_match("G5.txt"));
+
+    let unicode_ci = Glob::with_options("café/*.txt", ci).unwrap();
+    assert!(unicode_ci.is_match("CAFÉ/menu.TXT"));
+    assert!(unicode_ci.is_match("café/menu.txt"));
+}
+
+#[test]
+fn raw_bytes_matching() {
+    let g = Glob::new("dir/*.bin").unwrap();
+    assert!(g.is_match_bytes(b"dir/data.bin"));
+    assert!(g.is_match_bytes(b"dir\\data.bin"));
+    // Non-UTF-8 bytes inside wildcard
+    assert!(g.is_match_bytes(b"dir/\xFF\xFE.bin"));
+    assert!(!g.is_match_bytes(b"dir/\xFF/\xFE.bin"));
+}
+
+#[test]
+fn invalid_patterns_return_error() {
+    let invalid = [
+        "[abc",
+        "[",
+        "[]",
+        "[!]",
+        "[z-a]",
+        "{a,b",
+        "a,b}",
+        "foo\\",
+        "a{b,c{d,e}",
+    ];
+    for &pat in invalid.iter() {
+        let res = Glob::new(pat);
+        assert!(res.is_err(), "expected error for invalid pattern '{}'", pat);
+        let err: Error = res.unwrap_err();
+        assert_eq!(err.pattern(), pat);
+        let msg = format!("{}", err);
+        assert!(!msg.is_empty());
+        // Ensure std::error::Error trait is implemented
+        let dyn_err: &dyn std::error::Error = &err;
+        assert!(!format!("{}", dyn_err).is_empty());
+    }
+}
+
+#[test]
+fn redos_pathological_patterns_do_not_hang() {
+    // Classic catastrophic-backtracking glob pattern
+    let g = Glob::new("*a*a*a*a*a*a*a*a*b").unwrap();
+    let mut long_a = String::with_capacity(2000);
+    for _ in 0..2000 {
+        long_a.push('a');
+    }
+    assert!(!g.is_match(long_a.as_str()));
+
+    let mut long_ab = long_a.clone();
+    long_ab.push('b');
+    assert!(g.is_match(long_ab.as_str()));
+
+    // Large NFA (> 128 states) exercising the Vec-based Thompson NFA path
+    let mut big_pat = String::new();
+    for _ in 0..40 {
+        big_pat.push_str("{a,aa}");
+    }
+    big_pat.push('b');
+    let big = Glob::new(big_pat.as_str()).unwrap();
+    let mut many_a = String::with_capacity(120);
+    for _ in 0..120 {
+        many_a.push('a');
+    }
+    assert!(!big.is_match(many_a.as_str()));
+    let mut valid = String::with_capacity(61);
+    for _ in 0..60 {
+        valid.push('a');
+    }
+    valid.push('b');
+    assert!(big.is_match(valid.as_str()));
+}
+
+#[test]
+fn globset_empty_and_ordering() {
+    let empty = GlobSet::empty();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert!(!empty.is_match("foo.rs"));
+    assert!(empty.matches("foo.rs").is_empty());
+
+    let mut b = GlobSetBuilder::new();
+    b.add(Glob::new("**/*.rs").unwrap()) // 0: ext_rec
+        .add(Glob::new("src/**/*.rs").unwrap()) // 1: prefix_suffix
+        .add(Glob::new("src/main.rs").unwrap()) // 2: exact literal
+        .add(Glob::new("**/main.rs").unwrap()) // 3: basename literal
+        .add(Glob::new("src/**").unwrap()) // 4: top_dir
+        .add(Glob::new("{src,lib}/main.?s").unwrap()) // 5: NFA
+        .add(Glob::new("**/*.{rs,rs}").unwrap()); // 6: duplicate ext in braces
+    let set = b.build().unwrap();
+
+    assert_eq!(set.len(), 7);
+    assert!(!set.is_empty());
+    assert!(set.is_match("src/main.rs"));
+    assert!(set.is_match_path(Path::new(r"src\main.rs")));
+    assert_eq!(set.matches("src/main.rs"), vec![0, 1, 2, 3, 4, 5, 6]);
+
+    // matches_into clears previous buffer contents
+    let mut buf = vec![99, 100];
+    set.matches_into("lib/main.rs", &mut buf);
+    assert_eq!(buf, vec![0, 3, 5, 6]);
+}
+
+#[test]
+fn gitignore_last_match_wins_workflow() {
+    // Rules:
+    // 0: *.log          (ignore)
+    // 1: !important.log (negate / keep)
+    // 2: target/**      (ignore)
+    // 3: **/build/**    (ignore)
+    // 4: !build/keep.fr (negate / keep)
+    let rules = [
+        ("*.log", false),
+        ("important.log", true),
+        ("target/**", false),
+        ("**/build/**", false),
+        ("build/keep.fr", true),
+    ];
+
+    let mut builder = GlobSetBuilder::new();
+    for &(pat, _) in rules.iter() {
+        builder.add(Glob::new(pat).unwrap());
+    }
+    let set = builder.build().unwrap();
+
+    let is_ignored = |path: &str| -> bool {
+        let hits = set.matches(path);
+        match hits.last() {
+            Some(&last_idx) => !rules[last_idx].1,
+            None => false,
+        }
+    };
+
+    assert!(is_ignored("debug.log"));
+    assert!(!is_ignored("important.log"));
+    assert!(is_ignored("target/debug/app"));
+    assert!(is_ignored("packages/a/build/out.o"));
+    assert!(is_ignored("build/out.o"));
+    assert!(!is_ignored("build/keep.fr"));
+    assert!(!is_ignored("src/main.fr"));
+}

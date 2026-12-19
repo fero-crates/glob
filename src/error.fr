@@ -1,0 +1,91 @@
+use std::fmt;
+
+/// The kind of error that occurred when parsing or compiling a glob pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorKind {
+    UnclosedClass,
+    InvalidRange { start: char, end: char },
+    UnclosedBrace,
+    UnmatchedCloseBrace,
+    DanglingEscape,
+    NestingTooDeep,
+}
+
+/// An error that occurred while parsing or compiling a glob pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pattern: String,
+    pos: usize,
+    kind: ErrorKind,
+}
+
+impl Error {
+    pub(crate) fn new(pattern: &str, pos: usize, kind: ErrorKind) -> Error {
+        Error {
+            pattern: String::from(pattern),
+            pos,
+            kind,
+        }
+    }
+
+    /// Returns the original glob pattern that caused this error.
+    pub fn pattern(&self) -> &str {
+        self.pattern.as_str()
+    }
+
+    /// Returns the byte offset in the pattern where the error was detected.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.kind {
+            ErrorKind::UnclosedClass => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: unclosed character class '['",
+                self.pattern, self.pos
+            )
+            }
+            ErrorKind::InvalidRange { start, end } => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: invalid character range '{}-{}'",
+                self.pattern, self.pos, start, end
+            )
+            }
+            ErrorKind::UnclosedBrace => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: unclosed alternation brace '{{'",
+                self.pattern, self.pos
+            )
+            }
+            ErrorKind::UnmatchedCloseBrace => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: unmatched closing brace '}}'",
+                self.pattern, self.pos
+            )
+            }
+            ErrorKind::DanglingEscape => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: dangling backslash escape at end of pattern",
+                self.pattern, self.pos
+            )
+            }
+            ErrorKind::NestingTooDeep => {
+                write!(
+                f,
+                "error parsing glob '{}' at byte {}: brace alternation nesting exceeds maximum depth",
+                self.pattern, self.pos
+            )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}

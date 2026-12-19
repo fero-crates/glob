@@ -1,0 +1,488 @@
+use crate::{
+    ast::{CharClass, GlobOptions, Token, chars_eq_ci},
+    fast::{ends_with_bytes, starts_with_bytes},
+};
+
+#[derive(Clone, Debug)]
+enum Inst {
+    Byte(u8),
+    ByteIgnoreCase(u8),
+    Char(char),
+    Any { allow_slash: bool },
+    Class(usize),
+    Jump(usize),
+    Split(usize, usize),
+    Match,
+}
+
+#[derive(Clone, Debug)]
+struct SmallNfaTables {
+    start_mask: [u64; 2],
+    match_mask: [u64; 2],
+    next_masks: Vec<[u64; 2]>,
+}
+
+/// A compiled Thompson NFA for linear-time glob matching.
+///
+/// Guarantees `O(|states| * |input|)` worst-case time with zero backtracking.
+/// Patterns with up to 128 NFA instructions execute in pure stack bitsets
+/// with zero heap allocations per match call.
+#[derive(Clone, Debug)]
+pub(crate) struct Nfa {
+    insts: Vec<Inst>,
+    classes: Vec<CharClass>,
+    case_insensitive: bool,
+    req_prefix: Vec<u8>,
+    req_suffix: Vec<u8>,
+    small: Option<SmallNfaTables>,
+}
+
+impl Nfa {
+    pub(crate) fn compile(tokens: &[Token], opts: GlobOptions) -> Nfa {
+        let mut insts: Vec<Inst> = Vec::with_capacity(tokens.len() * 2 + 1);
+        let mut classes: Vec<CharClass> = Vec::new();
+        compile_seq(tokens, opts, &mut insts, &mut classes);
+        insts.push(Inst::Match);
+
+        let req_prefix = extract_req_prefix(tokens, opts.case_insensitive);
+        let req_suffix = extract_req_suffix(tokens, opts.case_insensitive);
+
+        let small = if insts.len() <= 128 {
+            Some(build_small_tables(&insts))
+        } else {
+            None
+        };
+
+        Nfa {
+            insts,
+            classes,
+            case_insensitive: opts.case_insensitive,
+            req_prefix,
+            req_suffix,
+            small,
+        }
+    }
+
+    pub(crate) fn is_match(&self, bytes: &[u8]) -> bool {
+        if !self.req_prefix.is_empty()
+            && !starts_with_bytes(bytes, self.req_prefix.as_slice(), self.case_insensitive)
+        {
+            return false;
+        }
+        if !self.req_suffix.is_empty()
+            && !ends_with_bytes(bytes, self.req_suffix.as_slice(), self.case_insensitive)
+        {
+            return false;
+        }
+        if let Some(tables) = &self.small {
+            self.run_small(bytes, tables)
+        } else {
+            self.run_large(bytes)
+        }
+    }
+
+    #[inline]
+    fn inst_matches(&self, idx: usize, cp: u32) -> bool {
+        match self.insts[idx] {
+            Inst::Byte(b) => cp == b as u32,
+            Inst::ByteIgnoreCase(lc) => cp < 128 && (cp as u8).to_ascii_lowercase() == lc,
+            Inst::Char(expected) => {
+                if cp > 0x10FFFF {
+                    return false;
+                }
+                match char::from_u32(cp) {
+                    Some(c) => {
+                        if self.case_insensitive {
+                            chars_eq_ci(c, expected)
+                        } else {
+                            c == expected
+                        }
+                    }
+                    None => false,
+                }
+            }
+            Inst::Any { allow_slash } => allow_slash || cp != b'/' as u32,
+            Inst::Class(cls_idx) => self.classes[cls_idx].matches_cp(cp),
+            Inst::Jump(_) | Inst::Split(_, _) | Inst::Match => false,
+        }
+    }
+
+    fn run_small(&self, bytes: &[u8], tables: &SmallNfaTables) -> bool {
+        let mut curr0 = tables.start_mask[0];
+        let mut curr1 = tables.start_mask[1];
+        let not_match0 = !tables.match_mask[0];
+        let not_match1 = !tables.match_mask[1];
+
+        let mut pos = 0;
+        let len = bytes.len();
+        while pos < len {
+            let (cp, next_pos) = decode_cp(bytes, pos);
+            pos = next_pos;
+
+            let mut next0: u64 = 0;
+            let mut next1: u64 = 0;
+
+            let mut w0 = curr0 & not_match0;
+            while w0 != 0 {
+                let s = w0.trailing_zeros() as usize;
+                w0 &= w0 - 1;
+                if self.inst_matches(s, cp) {
+                    let m = tables.next_masks[s];
+                    next0 |= m[0];
+                    next1 |= m[1];
+                }
+            }
+
+            let mut w1 = curr1 & not_match1;
+            while w1 != 0 {
+                let s = (w1.trailing_zeros() as usize) + 64;
+                w1 &= w1 - 1;
+                if self.inst_matches(s, cp) {
+                    let m = tables.next_masks[s];
+                    next0 |= m[0];
+                    next1 |= m[1];
+                }
+            }
+
+            curr0 = next0;
+            curr1 = next1;
+            if (curr0 | curr1) == 0 {
+                return false;
+            }
+        }
+
+        ((curr0 & tables.match_mask[0]) | (curr1 & tables.match_mask[1])) != 0
+    }
+
+    fn run_large(&self, bytes: &[u8]) -> bool {
+        let n = self.insts.len();
+        let mut curr: Vec<usize> = Vec::with_capacity(32);
+        let mut next: Vec<usize> = Vec::with_capacity(32);
+        let mut stack: Vec<usize> = Vec::with_capacity(32);
+        let mut visited: Vec<u32> = vec![0; n];
+        let mut gen_id: u32 = 1;
+
+        add_epsilon_large(&self.insts, 0, &mut curr, &mut stack, &mut visited, gen_id);
+
+        let mut pos = 0;
+        let len = bytes.len();
+        while pos < len {
+            let (cp, next_pos) = decode_cp(bytes, pos);
+            pos = next_pos;
+
+            gen_id = gen_id.wrapping_add(1);
+            if gen_id == 0 {
+                for v in visited.iter_mut() {
+                    *v = 0;
+                }
+                gen_id = 1;
+            }
+            next.clear();
+
+            for &s in curr.iter() {
+                if self.inst_matches(s, cp) {
+                    add_epsilon_large(
+                        &self.insts,
+                        s + 1,
+                        &mut next,
+                        &mut stack,
+                        &mut visited,
+                        gen_id,
+                    );
+                }
+            }
+
+            if next.is_empty() {
+                return false;
+            }
+            std::mem::swap(&mut curr, &mut next);
+        }
+
+        for &s in curr.iter() {
+            if matches!(self.insts[s], Inst::Match) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn compile_seq(
+    tokens: &[Token],
+    opts: GlobOptions,
+    insts: &mut Vec<Inst>,
+    classes: &mut Vec<CharClass>,
+) {
+    for tok in tokens.iter() {
+        match tok {
+            Token::Literal(c) => {
+                let ch = *c;
+                if ch.is_ascii() {
+                    if opts.case_insensitive && ch.is_ascii_alphabetic() {
+                        insts.push(Inst::ByteIgnoreCase((ch as u8).to_ascii_lowercase()));
+                    } else {
+                        insts.push(Inst::Byte(ch as u8));
+                    }
+                } else {
+                    insts.push(Inst::Char(ch));
+                }
+            }
+            Token::AnyChar => {
+                insts.push(Inst::Any {
+                    allow_slash: !opts.literal_separator,
+                });
+            }
+            Token::ZeroOrMore => {
+                let s = insts.len();
+                insts.push(Inst::Split(s + 1, s + 3));
+                insts.push(Inst::Any {
+                    allow_slash: !opts.literal_separator,
+                });
+                insts.push(Inst::Jump(s));
+            }
+            Token::AnyRecursive => {
+                let s = insts.len();
+                insts.push(Inst::Split(s + 1, s + 3));
+                insts.push(Inst::Any { allow_slash: true });
+                insts.push(Inst::Jump(s));
+            }
+            Token::ZeroOrMoreDirs => {
+                let s0 = insts.len();
+                insts.push(Inst::Split(s0 + 5, s0 + 1));
+                insts.push(Inst::Split(s0 + 4, s0 + 2));
+                insts.push(Inst::Any { allow_slash: true });
+                insts.push(Inst::Jump(s0 + 1));
+                insts.push(Inst::Byte(b'/'));
+            }
+            Token::Class(cls) => {
+                let idx = classes.len();
+                classes.push(cls.clone());
+                insts.push(Inst::Class(idx));
+            }
+            Token::Alternation(branches) => {
+                if branches.is_empty() {
+                    continue;
+                }
+                if branches.len() == 1 {
+                    compile_seq(branches[0].as_slice(), opts, insts, classes);
+                    continue;
+                }
+                let mut jump_patches: Vec<usize> = Vec::with_capacity(branches.len() - 1);
+                let last_idx = branches.len() - 1;
+                for (i, branch) in branches.iter().enumerate() {
+                    if i < last_idx {
+                        let split_idx = insts.len();
+                        insts.push(Inst::Split(split_idx + 1, 0));
+                        compile_seq(branch.as_slice(), opts, insts, classes);
+                        let jmp_idx = insts.len();
+                        insts.push(Inst::Jump(0));
+                        jump_patches.push(jmp_idx);
+                        let next_branch = insts.len();
+                        insts[split_idx] = Inst::Split(split_idx + 1, next_branch);
+                    } else {
+                        compile_seq(branch.as_slice(), opts, insts, classes);
+                    }
+                }
+                let after = insts.len();
+                for jmp_idx in jump_patches {
+                    insts[jmp_idx] = Inst::Jump(after);
+                }
+            }
+        }
+    }
+}
+
+fn build_small_tables(insts: &[Inst]) -> SmallNfaTables {
+    let n = insts.len();
+    let start_mask = epsilon_closure_small(insts, 0);
+    let mut match_mask = [0u64; 2];
+    let mut next_masks: Vec<[u64; 2]> = Vec::with_capacity(n);
+
+    for (i, inst) in insts.iter().enumerate() {
+        match inst {
+            Inst::Match => {
+                match_mask[i >> 6] |= 1u64 << (i & 63);
+                next_masks.push([0, 0]);
+            }
+            Inst::Jump(_) | Inst::Split(_, _) => {
+                next_masks.push([0, 0]);
+            }
+            _ => {
+                next_masks.push(epsilon_closure_small(insts, i + 1));
+            }
+        }
+    }
+
+    SmallNfaTables {
+        start_mask,
+        match_mask,
+        next_masks,
+    }
+}
+
+fn epsilon_closure_small(insts: &[Inst], start: usize) -> [u64; 2] {
+    let mut seen = [0u64; 2];
+    let mut out = [0u64; 2];
+    let mut stack = [0usize; 128];
+    let mut top: usize = 0;
+
+    stack[top] = start;
+    top += 1;
+
+    while top > 0 {
+        top -= 1;
+        let s = stack[top];
+        let word = s >> 6;
+        let bit = 1u64 << (s & 63);
+        if (seen[word] & bit) != 0 {
+            continue;
+        }
+        seen[word] |= bit;
+
+        match insts[s] {
+            Inst::Jump(target) => {
+                stack[top] = target;
+                top += 1;
+            }
+            Inst::Split(a, b) => {
+                stack[top] = b;
+                top += 1;
+                stack[top] = a;
+                top += 1;
+            }
+            _ => {
+                out[word] |= bit;
+            }
+        }
+    }
+
+    out
+}
+
+fn add_epsilon_large(
+    insts: &[Inst],
+    start: usize,
+    out: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+    visited: &mut [u32],
+    gen_id: u32,
+) {
+    stack.clear();
+    stack.push(start);
+    while let Some(s) = stack.pop() {
+        if visited[s] == gen_id {
+            continue;
+        }
+        visited[s] = gen_id;
+        match insts[s] {
+            Inst::Jump(target) => stack.push(target),
+            Inst::Split(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            _ => out.push(s),
+        }
+    }
+}
+
+fn extract_req_prefix(tokens: &[Token], ci: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4];
+    for tok in tokens.iter() {
+        match tok {
+            Token::Literal(c) => {
+                let ch = *c;
+                if ci {
+                    if !ch.is_ascii() {
+                        break;
+                    }
+                    out.push((ch as u8).to_ascii_lowercase());
+                } else {
+                    let s = ch.encode_utf8(&mut buf);
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn extract_req_suffix(tokens: &[Token], ci: bool) -> Vec<u8> {
+    let mut start = tokens.len();
+    while start > 0 {
+        match tokens[start - 1] {
+            Token::Literal(c) => {
+                if ci && !c.is_ascii() {
+                    break;
+                }
+                start -= 1;
+            }
+            _ => break,
+        }
+    }
+    if start == tokens.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4];
+    for tok in tokens[start..].iter() {
+        if let Token::Literal(c) = tok {
+            let ch = *c;
+            if ci {
+                out.push((ch as u8).to_ascii_lowercase());
+            } else {
+                let s = ch.encode_utf8(&mut buf);
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decodes one UTF-8 scalar value (or raw invalid byte tagged above
+/// `0x10FFFF`).
+#[inline]
+fn decode_cp(bytes: &[u8], idx: usize) -> (u32, usize) {
+    let b0 = bytes[idx];
+    if b0 < 0x80 {
+        return (b0 as u32, idx + 1);
+    }
+    decode_cp_slow(bytes, idx, b0)
+}
+
+#[cold]
+fn decode_cp_slow(bytes: &[u8], idx: usize, b0: u8) -> (u32, usize) {
+    let len = bytes.len();
+    if b0 >= 0xC2 && b0 <= 0xDF && idx + 1 < len {
+        let b1 = bytes[idx + 1];
+        if (b1 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
+            return (cp, idx + 2);
+        }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && idx + 2 < len {
+        let b1 = bytes[idx + 1];
+        let b2 = bytes[idx + 2];
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp =
+                (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+            if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                return (cp, idx + 3);
+            }
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && idx + 3 < len {
+        let b1 = bytes[idx + 1];
+        let b2 = bytes[idx + 2];
+        let b3 = bytes[idx + 3];
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((b1 & 0x3F) as u32) << 12)
+                | (((b2 & 0x3F) as u32) << 6)
+                | ((b3 & 0x3F) as u32);
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                return (cp, idx + 4);
+            }
+        }
+    }
+    (0x110000 + b0 as u32, idx + 1)
+}

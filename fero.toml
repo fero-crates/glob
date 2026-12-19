@@ -1,0 +1,9 @@
+[package]
+name = "glob"
+version = "0.1.0"
+description = "Fast, zero-dependency glob pattern compiler and multi-pattern GlobSet matcher"
+license = "MIT"
+repository = "https://github.com/fero-crates/glob"
+authors = ["Fero Contributors"]
+categories = ["filesystem", "text-processing"]
+keywords = ["glob", "globset", "gitignore", "pattern", "path"]

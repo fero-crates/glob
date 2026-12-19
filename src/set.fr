@@ -1,0 +1,514 @@
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, Hasher},
+    path::Path,
+};
+
+use crate::{
+    Glob,
+    error::Error,
+    fast::{Matcher, basename, contains_byte, file_ext, find_byte, normalize_path},
+    nfa::Nfa,
+};
+
+const FX_K: u64 = 0x517cc1b727220a95;
+
+#[derive(Clone, Copy, Default, Debug)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.hash;
+        for &b in bytes.iter() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(FX_K);
+        }
+        self.hash = h;
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+type FastMap = HashMap<Vec<u8>, Vec<usize>, FxBuildHasher>;
+
+fn new_fast_map() -> FastMap {
+    HashMap::with_hasher(FxBuildHasher)
+}
+
+fn insert_index(map: &mut FastMap, key: Vec<u8>, idx: usize) {
+    match map.get_mut(key.as_slice()) {
+        Some(list) => {
+            if list.last() != Some(&idx) {
+                list.push(idx);
+            }
+        }
+        None => {
+            map.insert(key, vec![idx]);
+        }
+    }
+}
+
+#[inline]
+fn lookup_ci<'a>(map: &'a FastMap, key: &[u8]) -> Option<&'a Vec<usize>> {
+    if key.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut i = 0;
+        while i < key.len() {
+            buf[i] = key[i].to_ascii_lowercase();
+            i += 1;
+        }
+        map.get(&buf[..key.len()])
+    } else {
+        let mut owned = Vec::with_capacity(key.len());
+        for &b in key.iter() {
+            owned.push(b.to_ascii_lowercase());
+        }
+        map.get(owned.as_slice())
+    }
+}
+
+/// A builder for constructing a [`GlobSet`].
+///
+/// # Examples
+///
+/// ```
+/// use glob::{Glob, GlobSetBuilder};
+///
+/// let mut builder = GlobSetBuilder::new();
+/// builder.add(Glob::new("*.fr").unwrap());
+/// builder.add(Glob::new("src/**/*.fr").unwrap());
+/// let set = builder.build().unwrap();
+///
+/// assert_eq!(set.len(), 2);
+/// assert!(set.is_match("src/main.fr"));
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct GlobSetBuilder {
+    globs: Vec<Glob>,
+}
+
+impl GlobSetBuilder {
+    /// Creates a new, empty `GlobSetBuilder`.
+    pub fn new() -> GlobSetBuilder {
+        GlobSetBuilder { globs: Vec::new() }
+    }
+
+    /// Adds a compiled [`Glob`] to the set.
+    ///
+    /// Patterns are assigned sequential zero-based indices in the order they
+    /// are added; [`GlobSet::matches`] returns matching indices in this order.
+    pub fn add(&mut self, glob: Glob) -> &mut GlobSetBuilder {
+        self.globs.push(glob);
+        self
+    }
+
+    /// Builds an immutable [`GlobSet`] from all added globs.
+    pub fn build(&self) -> Result<GlobSet, Error> {
+        let mut set = GlobSet::empty();
+        set.count = self.globs.len();
+
+        for (idx, glob) in self.globs.iter().enumerate() {
+            match &glob.matcher {
+                Matcher::MatchAll => {
+                    set.match_all.push(idx);
+                }
+                Matcher::Literal { pat, ci } => {
+                    if *ci {
+                        insert_index(&mut set.exact_ci, pat.clone(), idx);
+                    } else {
+                        insert_index(&mut set.exact_cs, pat.clone(), idx);
+                    }
+                }
+                Matcher::BasenameLiteral { pat, ci } => {
+                    if *ci {
+                        insert_index(&mut set.basename_ci, pat.clone(), idx);
+                    } else {
+                        insert_index(&mut set.basename_cs, pat.clone(), idx);
+                    }
+                }
+                Matcher::Extension { ext, recursive, ci } => match (*recursive, *ci) {
+                    (true, false) => insert_index(&mut set.ext_rec_cs, ext.clone(), idx),
+                    (true, true) => insert_index(&mut set.ext_rec_ci, ext.clone(), idx),
+                    (false, false) => insert_index(&mut set.ext_root_cs, ext.clone(), idx),
+                    (false, true) => insert_index(&mut set.ext_root_ci, ext.clone(), idx),
+                },
+                Matcher::Extensions {
+                    exts,
+                    recursive,
+                    ci,
+                } => {
+                    for ext in exts.iter() {
+                        match (*recursive, *ci) {
+                            (true, false) => insert_index(&mut set.ext_rec_cs, ext.clone(), idx),
+                            (true, true) => insert_index(&mut set.ext_rec_ci, ext.clone(), idx),
+                            (false, false) => insert_index(&mut set.ext_root_cs, ext.clone(), idx),
+                            (false, true) => insert_index(&mut set.ext_root_ci, ext.clone(), idx),
+                        }
+                    }
+                }
+                Matcher::Prefix {
+                    prefix,
+                    recursive,
+                    ci,
+                } if *recursive
+                    && prefix.len() > 1
+                    && prefix.last() == Some(&b'/')
+                    && !contains_byte(&prefix[..prefix.len() - 1], b'/') =>
+                {
+                    let dir = prefix[..prefix.len() - 1].to_vec();
+                    if *ci {
+                        insert_index(&mut set.top_dir_ci, dir, idx);
+                    } else {
+                        insert_index(&mut set.top_dir_cs, dir, idx);
+                    }
+                }
+                Matcher::Nfa(nfa) => {
+                    set.nfas.push((idx, (**nfa).clone()));
+                }
+                other => {
+                    set.fast_other.push((idx, other.clone()));
+                }
+            }
+        }
+
+        Ok(set)
+    }
+}
+
+/// A compiled set of glob patterns that matches paths against all patterns in
+/// one pass.
+///
+/// Common patterns (exact literals, basename literals like `**/target`,
+/// single/multi extensions like `*.rs` or `**/*.{fr,rs}`, and top-level
+/// directory prefixes like `target/**`) are dispatched through O(1) hash maps.
+/// Remaining patterns run through direct prefix/suffix checks or a linear-time
+/// Thompson NFA.
+///
+/// # Examples
+///
+/// ```
+/// use glob::{Glob, GlobSetBuilder};
+///
+/// let mut builder = GlobSetBuilder::new();
+/// builder.add(Glob::new("*.log").unwrap());
+/// builder.add(Glob::new("important.log").unwrap());
+/// let set = builder.build().unwrap();
+///
+/// // Both patterns match; indices are returned in ascending insertion order.
+/// assert_eq!(set.matches("important.log"), vec![0, 1]);
+/// ```
+#[derive(Clone, Debug)]
+pub struct GlobSet {
+    count: usize,
+    match_all: Vec<usize>,
+    exact_cs: FastMap,
+    exact_ci: FastMap,
+    basename_cs: FastMap,
+    basename_ci: FastMap,
+    ext_rec_cs: FastMap,
+    ext_rec_ci: FastMap,
+    ext_root_cs: FastMap,
+    ext_root_ci: FastMap,
+    top_dir_cs: FastMap,
+    top_dir_ci: FastMap,
+    fast_other: Vec<(usize, Matcher)>,
+    nfas: Vec<(usize, Nfa)>,
+}
+
+impl GlobSet {
+    /// Creates an empty `GlobSet` that matches nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glob::GlobSet;
+    ///
+    /// let set = GlobSet::empty();
+    /// assert!(set.is_empty());
+    /// assert!(!set.is_match("anything"));
+    /// ```
+    pub fn empty() -> GlobSet {
+        GlobSet {
+            count: 0,
+            match_all: Vec::new(),
+            exact_cs: new_fast_map(),
+            exact_ci: new_fast_map(),
+            basename_cs: new_fast_map(),
+            basename_ci: new_fast_map(),
+            ext_rec_cs: new_fast_map(),
+            ext_rec_ci: new_fast_map(),
+            ext_root_cs: new_fast_map(),
+            ext_root_ci: new_fast_map(),
+            top_dir_cs: new_fast_map(),
+            top_dir_ci: new_fast_map(),
+            fast_other: Vec::new(),
+            nfas: Vec::new(),
+        }
+    }
+
+    /// Returns the number of globs in this set.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if this set contains no globs.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns `true` if any glob in this set matches `path`.
+    ///
+    /// Windows `\` path separators are normalized to `/` automatically.
+    pub fn is_match(&self, path: &str) -> bool {
+        self.is_match_bytes(path.as_bytes())
+    }
+
+    /// Returns `true` if any glob in this set matches `path`.
+    pub fn is_match_path(&self, path: &Path) -> bool {
+        self.is_match_bytes(path.as_os_str().as_encoded_bytes())
+    }
+
+    /// Returns `true` if any glob in this set matches the raw byte path.
+    pub fn is_match_bytes(&self, path: &[u8]) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        if !self.match_all.is_empty() {
+            return true;
+        }
+
+        let norm = normalize_path(path);
+        let bytes = norm.as_ref();
+
+        if !self.exact_cs.is_empty() && self.exact_cs.contains_key(bytes) {
+            return true;
+        }
+        if !self.exact_ci.is_empty() && lookup_ci(&self.exact_ci, bytes).is_some() {
+            return true;
+        }
+
+        let first_slash = find_byte(bytes, b'/');
+
+        if let Some(slash) = first_slash {
+            let top = &bytes[..slash];
+            if !self.top_dir_cs.is_empty() && self.top_dir_cs.contains_key(top) {
+                return true;
+            }
+            if !self.top_dir_ci.is_empty() && lookup_ci(&self.top_dir_ci, top).is_some() {
+                return true;
+            }
+        }
+
+        let base = if first_slash.is_some() {
+            basename(bytes)
+        } else {
+            bytes
+        };
+
+        if !self.basename_cs.is_empty() && self.basename_cs.contains_key(base) {
+            return true;
+        }
+        if !self.basename_ci.is_empty() && lookup_ci(&self.basename_ci, base).is_some() {
+            return true;
+        }
+
+        let has_ext_maps = !self.ext_rec_cs.is_empty()
+            || !self.ext_rec_ci.is_empty()
+            || (first_slash.is_none()
+                && (!self.ext_root_cs.is_empty() || !self.ext_root_ci.is_empty()));
+        if has_ext_maps {
+            if let Some(ext) = file_ext(base) {
+                if !self.ext_rec_cs.is_empty() && self.ext_rec_cs.contains_key(ext) {
+                    return true;
+                }
+                if !self.ext_rec_ci.is_empty() && lookup_ci(&self.ext_rec_ci, ext).is_some() {
+                    return true;
+                }
+                if first_slash.is_none() {
+                    if !self.ext_root_cs.is_empty() && self.ext_root_cs.contains_key(ext) {
+                        return true;
+                    }
+                    if !self.ext_root_ci.is_empty() && lookup_ci(&self.ext_root_ci, ext).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        for (_, m) in self.fast_other.iter() {
+            if m.is_match_normalized(bytes) {
+                return true;
+            }
+        }
+
+        for (_, nfa) in self.nfas.iter() {
+            if nfa.is_match(bytes) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns the indices of all globs in this set that match `path`, in
+    /// ascending insertion order without duplicates.
+    pub fn matches(&self, path: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.matches_into(path, &mut out);
+        out
+    }
+
+    /// Clears `out` and fills it with the indices of all globs in this set
+    /// that match `path`, in ascending insertion order without duplicates.
+    pub fn matches_into(&self, path: &str, out: &mut Vec<usize>) {
+        self.matches_bytes_into(path.as_bytes(), out);
+    }
+
+    /// Returns the indices of all globs in this set that match `path`, in
+    /// ascending insertion order without duplicates.
+    pub fn matches_path(&self, path: &Path) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.matches_path_into(path, &mut out);
+        out
+    }
+
+    /// Clears `out` and fills it with the indices of all globs in this set
+    /// that match `path`, in ascending insertion order without duplicates.
+    pub fn matches_path_into(&self, path: &Path, out: &mut Vec<usize>) {
+        self.matches_bytes_into(path.as_os_str().as_encoded_bytes(), out);
+    }
+
+    /// Returns the indices of all globs in this set that match the raw byte
+    /// path, in ascending insertion order without duplicates.
+    pub fn matches_bytes(&self, path: &[u8]) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.matches_bytes_into(path, &mut out);
+        out
+    }
+
+    /// Clears `out` and fills it with the indices of all globs in this set
+    /// that match the raw byte path, in ascending insertion order without
+    /// duplicates.
+    pub fn matches_bytes_into(&self, path: &[u8], out: &mut Vec<usize>) {
+        out.clear();
+        if self.count == 0 {
+            return;
+        }
+
+        if !self.match_all.is_empty() {
+            out.extend_from_slice(self.match_all.as_slice());
+        }
+
+        let norm = normalize_path(path);
+        let bytes = norm.as_ref();
+
+        if !self.exact_cs.is_empty() {
+            if let Some(ids) = self.exact_cs.get(bytes) {
+                out.extend_from_slice(ids.as_slice());
+            }
+        }
+        if !self.exact_ci.is_empty() {
+            if let Some(ids) = lookup_ci(&self.exact_ci, bytes) {
+                out.extend_from_slice(ids.as_slice());
+            }
+        }
+
+        let first_slash = find_byte(bytes, b'/');
+
+        if let Some(slash) = first_slash {
+            let top = &bytes[..slash];
+            if !self.top_dir_cs.is_empty() {
+                if let Some(ids) = self.top_dir_cs.get(top) {
+                    out.extend_from_slice(ids.as_slice());
+                }
+            }
+            if !self.top_dir_ci.is_empty() {
+                if let Some(ids) = lookup_ci(&self.top_dir_ci, top) {
+                    out.extend_from_slice(ids.as_slice());
+                }
+            }
+        }
+
+        let base = if first_slash.is_some() {
+            basename(bytes)
+        } else {
+            bytes
+        };
+
+        if !self.basename_cs.is_empty() {
+            if let Some(ids) = self.basename_cs.get(base) {
+                out.extend_from_slice(ids.as_slice());
+            }
+        }
+        if !self.basename_ci.is_empty() {
+            if let Some(ids) = lookup_ci(&self.basename_ci, base) {
+                out.extend_from_slice(ids.as_slice());
+            }
+        }
+
+        let has_ext_maps = !self.ext_rec_cs.is_empty()
+            || !self.ext_rec_ci.is_empty()
+            || (first_slash.is_none()
+                && (!self.ext_root_cs.is_empty() || !self.ext_root_ci.is_empty()));
+        if has_ext_maps {
+            if let Some(ext) = file_ext(base) {
+                if !self.ext_rec_cs.is_empty() {
+                    if let Some(ids) = self.ext_rec_cs.get(ext) {
+                        out.extend_from_slice(ids.as_slice());
+                    }
+                }
+                if !self.ext_rec_ci.is_empty() {
+                    if let Some(ids) = lookup_ci(&self.ext_rec_ci, ext) {
+                        out.extend_from_slice(ids.as_slice());
+                    }
+                }
+                if first_slash.is_none() {
+                    if !self.ext_root_cs.is_empty() {
+                        if let Some(ids) = self.ext_root_cs.get(ext) {
+                            out.extend_from_slice(ids.as_slice());
+                        }
+                    }
+                    if !self.ext_root_ci.is_empty() {
+                        if let Some(ids) = lookup_ci(&self.ext_root_ci, ext) {
+                            out.extend_from_slice(ids.as_slice());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (idx, m) in self.fast_other.iter() {
+            if m.is_match_normalized(bytes) {
+                out.push(*idx);
+            }
+        }
+
+        for (idx, nfa) in self.nfas.iter() {
+            if nfa.is_match(bytes) {
+                out.push(*idx);
+            }
+        }
+
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}

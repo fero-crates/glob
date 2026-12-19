@@ -1,0 +1,327 @@
+//! Fast, zero-dependency glob pattern compiler and multi-pattern [`GlobSet`]
+//! matcher.
+//!
+//! `glob` compiles glob patterns into either O(1)/linear fast-path matchers
+//! (literals, extensions, prefixes, suffixes, top-level directory prefixes) or
+//! a linear-time Thompson NFA that is immune to catastrophic backtracking.
+//!
+//! # Supported Syntax
+//!
+//! - `?` matches any single character (except `/` when
+//!   [`GlobOptions::literal_separator`] is `true`, the default).
+//! - `*` matches zero or more characters (not crossing `/` when
+//!   [`GlobOptions::literal_separator`] is `true`).
+//! - `**` matches zero or more path segments (`**/foo` matches `foo` and
+//!   `a/b/foo`; `foo/**` matches `foo/a` and `foo/a/b`; `a/**/b` matches `a/b`
+//!   and `a/x/y/b`).
+//! - `[abc]`, `[a-z]`, `[!a-z]` / `[^a-z]` match character classes (with
+//!   escaped `\]` and `\-`).
+//! - `{a,b,c}` matches alternation braces, including nested braces such as
+//!   `{src,lib}/**/*.{fr,rs}`.
+//! - `\` escapes metacharacters when [`GlobOptions::backslash_escape`] is
+//!   `true` (the default).
+//!
+//! Candidate paths automatically normalize Windows `\` separators to `/`, so
+//! `src\main.fr` matches `src/*.fr` on every platform.
+//!
+//! # Examples
+//!
+//! Single-pattern matching with [`Glob`]:
+//!
+//! ```
+//! use glob::Glob;
+//!
+//! let g = Glob::new("{src,lib}/**/*.{fr,rs}").unwrap();
+//! assert!(g.is_match("src/main.fr"));
+//! assert!(g.is_match("lib\\sub\\mod.rs"));
+//! assert!(!g.is_match("tests/main.fr"));
+//! ```
+//!
+//! Multi-pattern matching with [`GlobSetBuilder`] and [`GlobSet`]:
+//!
+//! ```
+//! use glob::{Glob, GlobSetBuilder};
+//!
+//! let mut builder = GlobSetBuilder::new();
+//! builder.add(Glob::new("**/*.log").unwrap());
+//! builder.add(Glob::new("important.log").unwrap());
+//! builder.add(Glob::new("target/**").unwrap());
+//! let set = builder.build().unwrap();
+//!
+//! assert!(set.is_match("target/debug/app"));
+//! assert_eq!(set.matches("important.log"), vec![0, 1]);
+//! ```
+
+mod ast;
+mod error;
+mod fast;
+mod nfa;
+mod set;
+
+use std::path::Path;
+
+use crate::fast::{Matcher, normalize_path};
+pub use crate::{
+    ast::GlobOptions,
+    error::Error,
+    set::{GlobSet, GlobSetBuilder},
+};
+
+/// A compiled glob pattern.
+///
+/// Use [`Glob::new`] for default options (`literal_separator: true`,
+/// `backslash_escape: true`, `case_insensitive: false`) or
+/// [`Glob::with_options`] to customize matching behavior.
+///
+/// # Examples
+///
+/// ```
+/// use glob::Glob;
+///
+/// let glob = Glob::new("src/**/*.fr").unwrap();
+/// assert_eq!(glob.as_str(), "src/**/*.fr");
+/// assert!(glob.is_match("src/lib.fr"));
+/// assert!(glob.is_match("src/parser/ast.fr"));
+/// assert!(!glob.is_match("tests/lib.fr"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Glob {
+    pattern: String,
+    pub(crate) matcher: Matcher,
+}
+
+impl Glob {
+    /// Compiles a glob pattern with [`GlobOptions::default`].
+    ///
+    /// Returns an [`Error`] if the pattern contains invalid syntax such as an
+    /// unclosed character class (`[abc`), a reversed character range (`[z-a]`),
+    /// an unmatched alternation brace (`{a,b` or `a}`), or a dangling trailing
+    /// backslash escape.
+    pub fn new(pattern: &str) -> Result<Glob, Error> {
+        Glob::with_options(pattern, GlobOptions::default())
+    }
+
+    /// Compiles a glob pattern with explicit [`GlobOptions`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glob::{Glob, GlobOptions};
+    ///
+    /// let g = Glob::with_options(
+    ///     "*.md",
+    ///     GlobOptions {
+    ///         case_insensitive: true,
+    ///         ..GlobOptions::default()
+    ///     },
+    /// )
+    /// .unwrap();
+    /// assert!(g.is_match("README.MD"));
+    /// ```
+    pub fn with_options(pattern: &str, opts: GlobOptions) -> Result<Glob, Error> {
+        let tokens = ast::parse(pattern, opts)?;
+        let matcher = Matcher::compile(tokens.as_slice(), opts);
+        Ok(Glob {
+            pattern: String::from(pattern),
+            matcher,
+        })
+    }
+
+    /// Returns the original glob pattern string.
+    pub fn as_str(&self) -> &str {
+        self.pattern.as_str()
+    }
+
+    /// Returns `true` if `path` matches this glob pattern.
+    ///
+    /// Windows `\` separators in `path` are normalized to `/` automatically.
+    pub fn is_match(&self, path: &str) -> bool {
+        self.is_match_bytes(path.as_bytes())
+    }
+
+    /// Returns `true` if `path` matches this glob pattern.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// use glob::Glob;
+    ///
+    /// let g = Glob::new("src/*.fr").unwrap();
+    /// assert!(g.is_match_path(Path::new("src/main.fr")));
+    /// ```
+    pub fn is_match_path(&self, path: &Path) -> bool {
+        self.is_match_bytes(path.as_os_str().as_encoded_bytes())
+    }
+
+    /// Returns `true` if the raw byte path matches this glob pattern.
+    ///
+    /// Bytes equal to `b'\\'` are normalized to `b'/'` before matching.
+    pub fn is_match_bytes(&self, path: &[u8]) -> bool {
+        let norm = normalize_path(path);
+        self.matcher.is_match_normalized(norm.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nfa::Nfa;
+
+    /// Verifies that every fast-path classifier produces identical results to
+    /// the general Thompson NFA across a broad matrix of patterns, options,
+    /// and candidate paths.
+    #[test]
+    fn fast_paths_match_nfa_exactly() {
+        let patterns = [
+            "",
+            "*",
+            "**",
+            "**/",
+            "Cargo.toml",
+            "src/lib.fr",
+            "*.rs",
+            "*.tar.gz",
+            "**/*.rs",
+            "**/*.tmp",
+            "**/*.{fr,rs,toml}",
+            "*.{fr,rs,toml}",
+            "**/target",
+            "**/src/lib.fr",
+            "**/target/**",
+            "**/node_modules/**",
+            "target/**",
+            "src/*",
+            "src/*.fr",
+            "src/**/*.fr",
+            "src/**/*_test.fr",
+            "src/*/mod.fr",
+            "*/foo",
+            "*_test.fr",
+            "**/*_test.fr",
+            "foo*",
+            "a/**/b",
+        ];
+
+        let paths = [
+            "",
+            "/",
+            "a",
+            "foo",
+            "foo/",
+            "foobar",
+            "Cargo.toml",
+            "CARGO.TOML",
+            "src/lib.fr",
+            "SRC/LIB.FR",
+            "src/main.fr",
+            "src/a/b/main.fr",
+            "src/a/mod.fr",
+            "src/a/b/mod.fr",
+            "src/_test.fr",
+            "src/foo_test.fr",
+            "src/sub/foo_test.fr",
+            "src/sub/foo_test.fr/",
+            "a.rs",
+            ".rs",
+            "a.RS",
+            "a/b.rs",
+            "a/.rs",
+            "a/b.rs/",
+            "a.rs/b",
+            "foo.tar.gz",
+            "a/foo.tar.gz",
+            "foo.tmp",
+            "a/b/foo.tmp",
+            "a/b/foo.toml",
+            "target",
+            "target/",
+            "target/debug/app",
+            "TARGET/debug/app",
+            "a/target",
+            "a/target/",
+            "a/target/b",
+            "a/b/target/c/d",
+            "my_target/a",
+            "node_modules/pkg/index.js",
+            "packages/web/node_modules/pkg/index.js",
+            "a/foo",
+            "/foo",
+            "a/b/foo",
+            "a/src/lib.fr",
+            "xsrc/lib.fr",
+            "a/b",
+            "a/x/b",
+            "a/x/y/b",
+            "ab",
+            "a\\b\\foo.rs",
+            "src\\main.fr",
+        ];
+
+        let opt_variants = [
+            GlobOptions::default(),
+            GlobOptions {
+                case_insensitive: true,
+                literal_separator: true,
+                backslash_escape: true,
+            },
+            GlobOptions {
+                case_insensitive: false,
+                literal_separator: false,
+                backslash_escape: true,
+            },
+            GlobOptions {
+                case_insensitive: true,
+                literal_separator: false,
+                backslash_escape: true,
+            },
+        ];
+
+        for &opts in opt_variants.iter() {
+            let mut builder = GlobSetBuilder::new();
+            let mut compiled_nfas: Vec<Nfa> = Vec::new();
+            let mut compiled_globs: Vec<Glob> = Vec::new();
+
+            for &pat in patterns.iter() {
+                let tokens = ast::parse(pat, opts).unwrap();
+                let nfa = Nfa::compile(tokens.as_slice(), opts);
+                let glob = Glob::with_options(pat, opts).unwrap();
+                builder.add(glob.clone());
+                compiled_nfas.push(nfa);
+                compiled_globs.push(glob);
+            }
+
+            let set = builder.build().unwrap();
+
+            for &path in paths.iter() {
+                let norm = normalize_path(path.as_bytes());
+                let mut expected_indices: Vec<usize> = Vec::new();
+                for i in 0..patterns.len() {
+                    let nfa_res = compiled_nfas[i].is_match(norm.as_ref());
+                    let glob_res = compiled_globs[i].is_match(path);
+                    assert_eq!(
+                        glob_res, nfa_res,
+                        "mismatch for pattern '{}' on path '{}' with opts {:?}",
+                        patterns[i], path, opts
+                    );
+                    if nfa_res {
+                        expected_indices.push(i);
+                    }
+                }
+                let set_indices = set.matches(path);
+                assert_eq!(
+                    set_indices, expected_indices,
+                    "GlobSet::matches mismatch on path '{}' with opts {:?}",
+                    path, opts
+                );
+                assert_eq!(
+                    set.is_match(path),
+                    !expected_indices.is_empty(),
+                    "GlobSet::is_match mismatch on path '{}' with opts {:?}",
+                    path, opts
+                );
+            }
+        }
+    }
+}
