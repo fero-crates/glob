@@ -58,10 +58,7 @@ pub(crate) fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
 /// path if no `/`).
 #[inline]
 pub(crate) fn basename(bytes: &[u8]) -> &[u8] {
-    match rfind_byte(bytes, b'/') {
-        Some(idx) => &bytes[idx + 1..],
-        None => bytes,
-    }
+    rfind_byte(bytes, b'/').map_or(bytes, |idx| &bytes[idx + 1..])
 }
 
 /// Returns the portion of `name` after the last `.` (excluding the `.` itself),
@@ -195,10 +192,7 @@ impl Matcher {
                 if !*recursive && contains_byte(bytes, b'/') {
                     return false;
                 }
-                match file_ext(basename(bytes)) {
-                    Some(e) => eq_bytes(e, ext.as_slice(), *ci),
-                    None => false,
-                }
+                file_ext(basename(bytes)).is_some_and(|e| eq_bytes(e, ext.as_slice(), *ci))
             }
             Matcher::Extensions {
                 exts,

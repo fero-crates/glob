@@ -7,19 +7,16 @@
 //!
 //! # Supported Syntax
 //!
-//! - `?` matches any single character (except `/` when
-//!   [`GlobOptions::literal_separator`] is `true`, the default).
-//! - `*` matches zero or more characters (not crossing `/` when
-//!   [`GlobOptions::literal_separator`] is `true`).
-//! - `**` matches zero or more path segments (`**/foo` matches `foo` and
-//!   `a/b/foo`; `foo/**` matches `foo/a` and `foo/a/b`; `a/**/b` matches `a/b`
-//!   and `a/x/y/b`).
-//! - `[abc]`, `[a-z]`, `[!a-z]` / `[^a-z]` match character classes (with
-//!   escaped `\]` and `\-`).
+//! - `?` matches any single character (except `/` when [`GlobOptions::literal_separator`] is
+//!   `true`, the default).
+//! - `*` matches zero or more characters (not crossing `/` when [`GlobOptions::literal_separator`]
+//!   is `true`).
+//! - `**` matches zero or more path segments (`**/foo` matches `foo` and `a/b/foo`; `foo/**`
+//!   matches `foo/a` and `foo/a/b`; `a/**/b` matches `a/b` and `a/x/y/b`).
+//! - `[abc]`, `[a-z]`, `[!a-z]` / `[^a-z]` match character classes (with escaped `\]` and `\-`).
 //! - `{a,b,c}` matches alternation braces, including nested braces such as
 //!   `{src,lib}/**/*.{fr,rs}`.
-//! - `\` escapes metacharacters when [`GlobOptions::backslash_escape`] is
-//!   `true` (the default).
+//! - `\` escapes metacharacters when [`GlobOptions::backslash_escape`] is `true` (the default).
 //!
 //! Candidate paths automatically normalize Windows `\` separators to `/`, so
 //! `src\main.fr` matches `src/*.fr` on every platform.
@@ -51,6 +48,8 @@
 //! assert!(set.is_match("target/debug/app"));
 //! assert_eq!(set.matches("important.log"), vec![0, 1]);
 //! ```
+
+#![deny(missing_docs)]
 
 mod ast;
 mod error;
