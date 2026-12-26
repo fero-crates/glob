@@ -120,6 +120,12 @@ impl GlobSetBuilder {
     }
 
     /// Builds an immutable [`GlobSet`] from all added globs.
+    ///
+    /// # Errors
+    ///
+    /// This method currently never returns `Err` because each [`Glob`] is
+    /// already validated when constructed; it returns `Result` for forward
+    /// compatibility with future whole-set compilation limits.
     pub fn build(&self) -> Result<GlobSet, Error> {
         let mut set = GlobSet::empty();
         set.count = self.globs.len();

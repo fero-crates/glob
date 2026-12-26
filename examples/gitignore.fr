@@ -1,0 +1,62 @@
+//! `.gitignore`-style last-match-wins path filtering using `GlobSetBuilder`
+//! and reusable `GlobSet::matches_into`.
+
+use glob::{Glob, GlobSetBuilder};
+
+struct Rule {
+    pattern: &'static str,
+    negated: bool,
+}
+
+fn main() {
+    let rules = [
+        Rule {
+            pattern: "**/*.log",
+            negated: false,
+        },
+        Rule {
+            pattern: "important.log",
+            negated: true,
+        },
+        Rule {
+            pattern: "target/**",
+            negated: false,
+        },
+        Rule {
+            pattern: "**/build/**",
+            negated: false,
+        },
+        Rule {
+            pattern: "build/keep.fr",
+            negated: true,
+        },
+    ];
+
+    let mut builder = GlobSetBuilder::new();
+    for rule in rules.iter() {
+        builder.add(Glob::new(rule.pattern).unwrap());
+    }
+    let set = builder.build().unwrap();
+
+    let candidates = [
+        "src/main.fr",
+        "debug.log",
+        "logs/app.log",
+        "important.log",
+        "target/debug/app",
+        "crates/a/build/out.o",
+        "build/keep.fr",
+    ];
+
+    // Reuse one scratch Vec across all paths to avoid per-path allocations.
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for &path in candidates.iter() {
+        set.matches_into(path, &mut matched_indices);
+        let ignored = match matched_indices.last() {
+            Some(&last_idx) => !rules[last_idx].negated,
+            None => false,
+        };
+        let status = if ignored { "IGNORED" } else { "KEPT   " };
+        println!("{}  {}  (rules: {:?})", status, path, matched_indices);
+    }
+}

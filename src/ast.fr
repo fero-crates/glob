@@ -444,7 +444,11 @@ fn ends_at_seg_boundary(tokens: &[Token], seg_start: bool) -> bool {
         None => seg_start,
         Some(Token::Literal('/')) | Some(Token::ZeroOrMoreDirs) => true,
         Some(Token::Alternation(branches)) => {
-            !branches.is_empty() && branches.iter().all(|b| ends_at_seg_boundary(b, false))
+            let prev_seg_start = ends_at_seg_boundary(&tokens[..tokens.len() - 1], seg_start);
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|b| ends_at_seg_boundary(b, prev_seg_start))
         }
         _ => false,
     }

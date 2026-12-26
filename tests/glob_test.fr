@@ -137,6 +137,31 @@ fn brace_alternation_and_nesting() {
     let comma = Glob::new("a,b.txt").unwrap();
     assert!(comma.is_match("a,b.txt"));
     assert!(!comma.is_match("a.txt"));
+
+    // Nested alternation with empty branch at segment start before `**/`
+    let nested_empty_seg = Glob::new("{{,a/},b/}**/foo").unwrap();
+    assert!(nested_empty_seg.is_match("foo"));
+    assert!(nested_empty_seg.is_match("x/foo"));
+    assert!(nested_empty_seg.is_match("a/foo"));
+    assert!(nested_empty_seg.is_match("a/x/y/foo"));
+    assert!(nested_empty_seg.is_match("b/foo"));
+    assert!(nested_empty_seg.is_match("b/x/foo"));
+    assert!(!nested_empty_seg.is_match("afoo"));
+    assert!(!nested_empty_seg.is_match("xfoo"));
+
+    let nested_after_dir = Glob::new("{x/{,a/},b/}**/foo").unwrap();
+    assert!(nested_after_dir.is_match("x/foo"));
+    assert!(nested_after_dir.is_match("x/z/foo"));
+    assert!(nested_after_dir.is_match("x/a/foo"));
+    assert!(nested_after_dir.is_match("x/a/z/foo"));
+    assert!(nested_after_dir.is_match("b/foo"));
+    assert!(!nested_after_dir.is_match("foo"));
+
+    // Non-segment-boundary prefix before empty branch must NOT treat `**/` as ZeroOrMoreDirs
+    let non_seg = Glob::new("{x{,a/},b/}**/foo").unwrap();
+    assert!(!non_seg.is_match("xfoo"));
+    assert!(!non_seg.is_match("x/y/foo"));
+    assert!(non_seg.is_match("x/foo"));
 }
 
 #[test]
